@@ -1,0 +1,38 @@
+Ez az eszköz egy **vezeték nélküli, 4 csatornás asztali hangkeverő**, amellyel fizikai tekerőgombokkal, valós időben lehet szabályozni egy Windowsos számítógép fő hangerejét, valamint külön-külön az egyes futó alkalmazások (például böngésző, Discord, Spotify vagy játékok) hangerejét – anélkül, hogy ki kellene lépni az aktuális programból, és anélkül, hogy az eszköznek kábelen kellene csatlakoznia a géphez.
+
+A rendszer két fő részből áll: egy **beágyazott hardveres vezérlőből** (ESP32-C3) és egy **számítógépen futó fogadóprogramból** (Python), amelyek a helyi Wi-Fi hálózaton keresztül kommunikálnak.
+
+---
+
+## 1. Hardveres felépítés
+
+A hardver szíve egy kompakt, beépített Wi-Fi-vel rendelkező mikrokontroller, amelyhez analóg bemenetek (potméterek) és egy digitális kijelző csatlakoznak egy közös 3,3 V-os tápellátáson.
+
+| Alkatrész | Szerepe (laikusoknak) | Műszaki részletek és bekötés (profiknak) |
+| --- | --- | --- |
+| **ESP32-C3 mikrokontroller** | Az eszköz „agya”: figyeli a gombok állását, rajzol a kijelzőre, és elküldi az adatokat Wi-Fi-n. | RISC-V alapú, 2,4 GHz-es Wi-Fi SoC. USB-C porton (akár powerbankról is) táplálható, belső feszültségszabályzója adja a 3,3 V-ot a perifériáknak. |
+| **4 db forgópotméter** | A 4 fizikai hangerőszabályzó tekerőgomb. | Feszültségosztóként bekötve (`3.3V` – `GND`), a középső lábuk a **GPIO 0, 1, 3, 4** (12 bites ADC) lábakra megy. A `GPIO 2` szándékosan kimaradt, mert indító (strapping) láb, így 0%-os állásnál megakadályozhatná a bootolást. |
+| **0,96" OLED kijelző** | Azonnali vizuális visszajelzés: mutatja a Wi-Fi állapotát és a 4 csatorna százalékos állását. | 128×64 pixeles, monokróm SSD1306 vezérlős kijelző. **I2C** buszon kommunikál (`0x3C` cím) a **GPIO 6 (SDA)** és **GPIO 7 (SCK/SCL)** lábakon. |
+
+---
+
+## 2. Működési folyamat (a tekeréstől a hangerőig)
+
+A teljes adatáramlás másodpercenként többször, a másodperc törtrésze alatt zajlik le:
+
+1. **Analóg jel mérése és zajszűrés (ESP32-C3)**
+Amikor eltekersz egy potmétert, az a 0 V és 3,3 V közötti feszültséget változtatja. Az ESP32 beépített analóg-digitális átalakítója (ADC) ezt egy 0 és 4095 közötti számmá alakítja. Mivel az analóg jelek enyhén „remeghetnek”, a program csatornánként **4 mérést átlagol (oversampling)**, majd az eredményt 0–100% közötti tartományra képezi le.
+2. **Hálózati forgalom optimalizálása**
+Az eszköz nem árasztja el feleslegesen a Wi-Fi hálózatot. Csak akkor küld új adatcsomagot, ha valamelyik potméter állása **legalább 2%-ot változott** (hiszterézis/deadband a zaj ellen), illetve ettől függetlenül **2 másodpercenként egyszer** küld egy állapotfrissítést (heartbeat), hogy a számítógép biztosan szinkronban maradjon.
+3. **Vezeték nélküli adatátvitel (Wi-Fi UDP Broadcast)**
+Az ESP32 egy egyszerű, szöveges adatcsomagot állít össze (pl. `80,50,100,25`), és ezt **UDP broadcast** (`255.255.255.255`, `4210`-es port) formájában kiküldi a helyi hálózatra.
+* **Miért UDP?** A hangerőszabályzásnál az alacsony késleltetés a legfontosabb. A TCP-vel ellentétben az UDP nem igényel kapcsolatfelépítést és nyugtázást, így a tekerés azonnal, akadásmentesen érződik.
+* **Miért broadcast?** Így nem kell beégetni a számítógép IP-címét az ESP32 kódjába – ha a router új IP-t ad a gépnek, a rendszer beavatkozás nélkül tovább működik.
+
+
+4. **Helyi kijelzés (OLED)**
+A mikrokontroller a háttérben folyamatosan frissíti az OLED kijelzőt: a felső sávban jelzi a Wi-Fi kapcsolat meglétét és a saját IP-címének végét, alatta pedig a 4 csatorna nevét (`MST`, `WEB`, `DSC`, `APP`), pontos százalékát és egy-egy grafikus csúszkát rajzol ki.
+5. **Számítógépes feldolgozás és hangerőállítás (Windows + Python)**
+A gépen a háttérben futó `mixer.py` script folyamatosan figyeli a `4210`-es UDP portot. Amint beérkezik egy csomag, szétbontja a 4 számra, és a **`pycaw` könyvtáron keresztül közvetlenül a Windows Core Audio API-t (WASAPI)** szólítja meg:
+* Az **1. érték** a rendszer fő hangerejét (`IAudioEndpointVolume`) állítja.
+* A **2–4. érték** végignézi az aktuálisan hangot kiadó Windows-folyamatokat (`GetAllSessions()`), és a konfigurációban megadott `.exe` nevek (pl. `chrome.exe`, `discord.exe`, `spotify.exe`) alapján csak az adott programok saját hangerejét (`SimpleAudioVolume`) módosítja.
